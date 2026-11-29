@@ -1,29 +1,74 @@
-﻿"""Offline test of Table charts and date filters. Scripted replies, no network."""
+﻿"""Offline tests for date filters and grouped date queries."""
+import json
+import unittest
+from unittest.mock import patch
+
+import pandas as pd
+
 from src.agent.agent import answer
 from src.agent.llm import FakeProvider
-from src.agent.schema import build_schema
-from src.answer_text import summarize
 
+TABLE = "APP_DB.PUBLIC.PRODUCTION_ORDERS"
 USER = {"username": "leadership1", "role": "LEADERSHIP", "row_scope": "ALL"}
-schema = build_schema(USER)
+SCHEMA = {
+    TABLE: {
+        "title": "Production Orders",
+        "owner_column": "OWNER",
+        "columns": {
+            "TARGET_DATE": {"kind": "date", "description": "Target completion date"},
+            "PLANT": {"kind": "text", "description": "Manufacturing location"},
+            "ENGINE_MODEL": {"kind": "text", "description": "Engine model"},
+            "QTY_PLANNED": {"kind": "number", "description": "Planned units"},
+            "QTY_BUILT": {"kind": "number", "description": "Units built"},
+        },
+    }
+}
 
-OCT = ('{"reasoning":"Total planned for October","table":"PRODUCTION_ORDERS","chart":"Table","x":null,'
-       '"group_by":[],"measures":[{"column":"QTY_PLANNED","agg":"Sum"}],"color":null,"bucket":null,'
-       '"filters":[],"date_filters":[{"column":"TARGET_DATE","year":null,"month":10,"from":null,"to":null}]}')
-MULTI = ('{"reasoning":"Planned and built by month, plant and engine model","table":"PRODUCTION_ORDERS",'
-         '"chart":"Table","x":null,"group_by":["TARGET_DATE","PLANT","ENGINE_MODEL"],'
-         '"measures":[{"column":"QTY_PLANNED","agg":"Sum"},{"column":"QTY_BUILT","agg":"Sum"}],'
-         '"color":null,"bucket":"Month","filters":[],"date_filters":[]}')
 
-for name, reply in [("quantity planned for october", OCT), ("planned and built by month, plant, engine", MULTI)]:
-    print("\n" + "=" * 70 + "\nQ:", name)
-    res = answer(USER, name, FakeProvider([reply]), schema)
-    print("status:", res["status"])
-    if res["status"] != "ok":
-        print(res)
-        continue
-    print("sql:", res["sql"])
-    print(res["df"].head(6).to_string(index=False))
-    print("-- written answer --")
-    for line in summarize(res):
-        print(" *", line)
+class DateQueryTests(unittest.TestCase):
+    def run_answer(self, question, spec, data):
+        with patch("src.agent.agent.check_rate"), \
+             patch("src.agent.agent._log"), \
+             patch("src.agent.agent.distinct_years", return_value=[2026]), \
+             patch("src.agent.agent.run_query", return_value=data) as query:
+            result = answer(USER, question, FakeProvider([json.dumps(spec)]), SCHEMA)
+        return result, query.call_args
+
+    def test_month_without_year_uses_the_only_data_year(self):
+        spec = {
+            "table": TABLE, "chart": "Table", "x": None, "group_by": [],
+            "measures": [{"column": "QTY_PLANNED", "agg": "Sum"}],
+            "filters": [], "date_filters": [{"column": "TARGET_DATE", "year": None,
+                "month": 10, "from": None, "to": None}],
+        }
+        data = pd.DataFrame({"SUM_QTY_PLANNED": [5000]})
+
+        result, query = self.run_answer("quantity planned for October", spec, data)
+
+        self.assertEqual(result["status"], "ok")
+        self.assertIn(TABLE, query.args[0])
+        self.assertEqual(query.args[1], {"d0_lo": "2026-10-01", "d0_hi": "2026-11-01"})
+
+    def test_grouped_date_table_supports_multiple_measures(self):
+        spec = {
+            "table": TABLE, "chart": "Table", "x": None,
+            "group_by": ["TARGET_DATE", "PLANT", "ENGINE_MODEL"],
+            "measures": [{"column": "QTY_PLANNED", "agg": "Sum"},
+                         {"column": "QTY_BUILT", "agg": "Sum"}],
+            "bucket": "Month", "filters": [], "date_filters": [],
+        }
+        data = pd.DataFrame({
+            "TARGET_DATE": [pd.Timestamp("2026-10-01")], "PLANT": ["Pune"], "ENGINE_MODEL": ["L9"],
+            "SUM_QTY_PLANNED": [5000], "SUM_QTY_BUILT": [4200],
+        })
+
+        result, query = self.run_answer("planned and built by month, plant, engine", spec, data)
+
+        self.assertEqual(result["status"], "ok")
+        self.assertIn("DATE_TRUNC('MONTH'", query.args[0])
+        self.assertIn('SUM("QTY_PLANNED")', query.args[0])
+        self.assertIn('SUM("QTY_BUILT")', query.args[0])
+
+
+if __name__ == "__main__":
+    unittest.main()

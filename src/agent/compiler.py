@@ -74,11 +74,85 @@ def _date_clauses(col: str, f: dict, i: int):
     return parts, params
 
 
+def _where_for_spec(user: dict, table: str, schema: dict, spec: dict) -> tuple[list[str], dict]:
+    where, params = [], {}
+    clause, scope_params = _scope(user, table, schema)
+    if clause:
+        where.append(clause)
+        params.update(scope_params)
+    for i, f in enumerate(spec.get("filters") or []):
+        col = _need(schema, table, f["column"])
+        names = []
+        for j, value in enumerate(f["values"]):
+            key = f"f{i}_{j}"
+            params[key] = value
+            names.append(f"%({key})s")
+        where.append(f"{col} IN ({', '.join(names)})")
+    for i, f in enumerate(spec.get("date_filters") or []):
+        parts, date_params = _date_clauses(_need(schema, table, f["column"]), f, i)
+        where.extend(parts)
+        params.update(date_params)
+    return where, params
+
+
+def _compile_nested_rank(user: dict, spec: dict, schema: dict):
+    table = spec["table"]
+    rank = spec["nested_rank"]
+    primary, secondary = rank["primary"], rank["secondary"]
+    measure = spec["measures"][0]
+    agg = measure["agg"]
+    if agg not in AGGS:
+        raise ValueError("Bad nested ranking aggregation.")
+    pcol, scol = _need(schema, table, primary), _need(schema, table, secondary)
+    value = "1" if measure["column"] is None else _need(schema, table, measure["column"])
+    where, params = _where_for_spec(user, table, schema, spec)
+    where_sql = " WHERE " + " AND ".join(where) if where else ""
+    aggregate = _FUNCS[agg]
+    measure_name = measure["column"] or "ROWS"
+    primary_alias = f"{primary}_TOTAL_{measure_name}"
+    secondary_alias = f"{secondary}_TOTAL_{measure_name}"
+    primary_order = "DESC" if rank["primary_order"] == "desc" else "ASC"
+    secondary_order = "DESC" if rank["secondary_order"] == "desc" else "ASC"
+
+    sql = f'''WITH __base AS (
+    SELECT {pcol} AS "__PRIMARY", {scol} AS "__SECONDARY", {value} AS "__VALUE"
+    FROM {table}{where_sql}
+), __primary_totals AS (
+    SELECT "__PRIMARY", {aggregate}("__VALUE") AS "__PRIMARY_TOTAL"
+    FROM __base GROUP BY "__PRIMARY"
+), __top_primary AS (
+    SELECT "__PRIMARY", "__PRIMARY_TOTAL" FROM __primary_totals
+    QUALIFY RANK() OVER (ORDER BY "__PRIMARY_TOTAL" {primary_order}) = 1
+), __secondary_totals AS (
+    SELECT b."__PRIMARY", b."__SECONDARY", {aggregate}(b."__VALUE") AS "__SECONDARY_TOTAL"
+    FROM __base b JOIN __top_primary p ON b."__PRIMARY" = p."__PRIMARY"
+    GROUP BY b."__PRIMARY", b."__SECONDARY"
+), __top_secondary AS (
+    SELECT "__PRIMARY", "__SECONDARY", "__SECONDARY_TOTAL" FROM __secondary_totals
+    QUALIFY RANK() OVER (PARTITION BY "__PRIMARY" ORDER BY "__SECONDARY_TOTAL" {secondary_order}) = 1
+)
+SELECT p."__PRIMARY" AS "{primary}", p."__PRIMARY_TOTAL" AS "{primary_alias}",
+       s."__SECONDARY" AS "{secondary}", s."__SECONDARY_TOTAL" AS "{secondary_alias}"
+FROM __top_primary p JOIN __top_secondary s ON p."__PRIMARY" = s."__PRIMARY"
+ORDER BY p."__PRIMARY" LIMIT {int(MAX_GROUPS)}'''
+    info = {
+        "x": primary,
+        "color": secondary,
+        "measures": [primary_alias, secondary_alias],
+        "dims": [primary, secondary],
+        "date_dims": [],
+        "nested_rank": True,
+    }
+    return sql, params, info
+
+
 def compile_spec(user: dict, spec: dict, schema: dict):
     """Returns (sql, params, info). info names the result columns for the chart step."""
     table = spec["table"]
     if table not in schema:
         raise ValueError("Table is not available.")
+    if spec.get("nested_rank"):
+        return _compile_nested_rank(user, spec, schema)
     cols = schema[table]["columns"]
     if spec.get("chart") == "Table":
         dim_names = list(spec.get("group_by") or [])
@@ -109,23 +183,7 @@ def compile_spec(user: dict, spec: dict, schema: dict):
         aliases.append(a)
         select.append(f'{_FUNCS[m["agg"]]}({inner}) AS "{a}"')
 
-    where, params = [], {}
-    clause, p = _scope(user, table, schema)
-    if clause:
-        where.append(clause)
-        params.update(p)
-    for i, f in enumerate(spec.get("filters") or []):
-        col = _need(schema, table, f["column"])
-        names = []
-        for j, v in enumerate(f["values"]):
-            key = f"f{i}_{j}"
-            params[key] = v
-            names.append(f"%({key})s")
-        where.append(f"{col} IN ({', '.join(names)})")
-    for i, f in enumerate(spec.get("date_filters") or []):
-        parts, p = _date_clauses(_need(schema, table, f["column"]), f, i)
-        where.extend(parts)
-        params.update(p)
+    where, params = _where_for_spec(user, table, schema, spec)
 
     sql = f"SELECT {', '.join(select)} FROM {table}"
     if where:

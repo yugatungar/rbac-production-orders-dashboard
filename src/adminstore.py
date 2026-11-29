@@ -1,4 +1,6 @@
 ﻿import re
+import secrets
+import uuid
 
 import pandas as pd
 
@@ -7,6 +9,12 @@ from src.db import run_query
 ADMIN_ROLE = "ADMIN"
 PROTECTED_TABLE = "PRODUCTION_ORDERS"
 _IDENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_$]*(\.[A-Za-z_][A-Za-z0-9_$]*){0,2}$")
+_INTERNAL_TABLES = {
+    "ADMIN_CHANGE_LOG", "AGENT_LOG", "APP_ROLES", "APP_USERS", "AUDIT_LOG",
+    "COLUMN_DESCRIPTIONS", "DATASETS", "METRICS", "ORDER_CHANGE_HISTORY",
+    "ORDER_CHANGE_REQUESTS", "ORDER_CHANGE_REQUEST_FIELDS", "ROLE_COLUMN_ACCESS",
+    "ROLE_DATASET_ACCESS", "ROLE_PAGE_ACCESS",
+}
 
 
 def valid_identifier(name: str) -> bool:
@@ -23,10 +31,49 @@ def registered_tables() -> pd.DataFrame:
 
 def known_roles() -> list[str]:
     df = run_query(
-        "SELECT ROLE_NAME FROM ROLE_COLUMN_ACCESS UNION SELECT ROLE_NAME FROM ROLE_DATASET_ACCESS ORDER BY 1"
+        "SELECT ROLE_NAME FROM APP_ROLES "
+        "UNION SELECT ROLE_NAME FROM ROLE_COLUMN_ACCESS "
+        "UNION SELECT ROLE_NAME FROM ROLE_DATASET_ACCESS"
     )
-    roles = [r for r in df["ROLE_NAME"] if r != ADMIN_ROLE]
-    return [ADMIN_ROLE] + sorted(roles)
+    roles = {str(role) for role in df["ROLE_NAME"].dropna() if str(role).strip()}
+    return [ADMIN_ROLE] + sorted(roles - {ADMIN_ROLE})
+
+
+def available_roles() -> list[str]:
+    df = run_query("SELECT ROLE_NAME FROM APP_ROLES ORDER BY ROLE_NAME")
+    return list(df["ROLE_NAME"])
+
+
+def users() -> pd.DataFrame:
+    return run_query(
+        "SELECT USERNAME, DISPLAY_NAME, ROLE_NAME, IS_ACTIVE, PASSWORD_RESET_REQUIRED, CREATED_AT, LAST_LOGIN "
+        "FROM APP_USERS ORDER BY USERNAME"
+    )
+
+
+def register_user(admin: str, username: str, display_name: str, role: str) -> str:
+    username = (username or "").strip().lower()
+    display_name = (display_name or "").strip()
+    role = (role or "").strip().upper()
+    if not re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,62}", username):
+        raise ValueError("Username must start with a letter or number and contain only letters, numbers, '.', '_' or '-'.")
+    if not display_name:
+        raise ValueError("Enter the person's display name.")
+    if role not in available_roles():
+        raise ValueError("Select a valid role.")
+    if not run_query("SELECT 1 FROM APP_USERS WHERE USERNAME = %(u)s", {"u": username}).empty:
+        raise ValueError(f"Username '{username}' is already registered.")
+
+    from src.auth import hash_password
+
+    temporary_password = secrets.token_urlsafe(24)
+    run_query(
+        "INSERT INTO APP_USERS (USERNAME, DISPLAY_NAME, PASSWORD_HASH, ROLE_NAME, PASSWORD_RESET_REQUIRED) "
+        "VALUES (%(u)s, %(d)s, %(h)s, %(r)s, TRUE)",
+        {"u": username, "d": display_name, "h": hash_password(temporary_password), "r": role},
+    )
+    log_change(admin, "CREATE_USER", "APP_USERS", f"created {username} with role {role}")
+    return temporary_password
 
 
 def table_columns(table: str) -> list[str]:
@@ -38,7 +85,25 @@ def table_columns(table: str) -> list[str]:
 def browse_schema(schema: str) -> list[str]:
     if not valid_identifier(schema) or schema.count(".") != 1:
         raise ValueError("Use DATABASE.SCHEMA, for example APP_DB.PUBLIC.")
-    return list(run_query(f"SHOW TABLES IN SCHEMA {schema}")["name"])
+    rows = run_query(f"SHOW TABLES IN SCHEMA {schema}")
+    return [name for name in rows["name"] if str(name).upper() not in _INTERNAL_TABLES]
+
+
+def browse_database(database: str) -> list[str]:
+    database = normalise(database)
+    if not re.fullmatch(r"[A-Z_][A-Z0-9_$]*", database):
+        raise ValueError("Enter a database name using letters, numbers, underscores, or dollar signs.")
+    rows = run_query(f"SHOW TABLES IN DATABASE {database}")
+    columns = {str(column).lower(): column for column in rows.columns}
+    if not {"name", "schema_name"} <= columns.keys():
+        raise ValueError("Snowflake did not return the expected table listing.")
+    name_col = columns["name"]
+    schema_col = columns["schema_name"]
+    return [
+        f"{database}.{schema}.{name}"
+        for name, schema in zip(rows[name_col], rows[schema_col])
+        if str(name).upper() not in _INTERNAL_TABLES
+    ]
 
 
 def current_rules(table: str) -> dict:
@@ -174,3 +239,66 @@ def save_descriptions(admin: str, table: str, columns: list[str], descs: dict) -
     log_change(admin, "SAVE_DESCRIPTIONS", table,
                f"{len(changed)} description(s) changed: " + ", ".join(changed) if changed else "no description changes")
     return len(changed)
+
+
+def table_metrics(table: str) -> pd.DataFrame:
+    return run_query(
+        "SELECT METRIC_ID, LABEL, KIND, COL_A, COL_B, VALUE_FORMAT "
+        "FROM METRICS WHERE TABLE_NAME = %(t)s ORDER BY LABEL",
+        {"t": table},
+    )
+
+
+def save_metric(admin: str, table: str, metric_id: str | None, label: str, kind: str,
+                col_a: str, col_b: str, value_format: str) -> str:
+    label = (label or "").strip()
+    kind = (kind or "").strip().upper()
+    value_format = (value_format or "").strip().upper()
+    if not label or len(label) > 100:
+        raise ValueError("Enter a metric name of 1 to 100 characters.")
+    if kind not in {"RATIO", "DIFFERENCE"}:
+        raise ValueError("Metric type must be Ratio or Difference.")
+    if value_format not in {"NUMBER", "PERCENT"} or (kind == "DIFFERENCE" and value_format == "PERCENT"):
+        raise ValueError("Choose a valid format for this metric type.")
+
+    from src.agent.schema import column_kinds
+
+    kinds = column_kinds(table)
+    if col_a not in kinds or col_b not in kinds:
+        raise ValueError("Select columns from this table.")
+    if kinds[col_a] != "number" or kinds[col_b] != "number":
+        raise ValueError("Both metric source columns must be numeric.")
+    if col_a == col_b:
+        raise ValueError("Choose two different source columns.")
+
+    existing = table_metrics(table)
+    if any(row.LABEL.casefold() == label.casefold() and row.METRIC_ID != metric_id
+           for row in existing.itertuples(index=False)):
+        raise ValueError("A metric with that name already exists for this table.")
+
+    metric_id = metric_id or uuid.uuid4().hex
+    run_query(
+        "MERGE INTO METRICS AS target USING (SELECT %(id)s AS METRIC_ID, %(t)s AS TABLE_NAME, "
+        "%(label)s AS LABEL, %(kind)s AS KIND, %(a)s AS COL_A, %(b)s AS COL_B, "
+        "%(format)s AS VALUE_FORMAT) AS source "
+        "ON target.METRIC_ID = source.METRIC_ID AND target.TABLE_NAME = source.TABLE_NAME "
+        "WHEN MATCHED THEN UPDATE SET LABEL = source.LABEL, KIND = source.KIND, "
+        "COL_A = source.COL_A, COL_B = source.COL_B, VALUE_FORMAT = source.VALUE_FORMAT "
+        "WHEN NOT MATCHED THEN INSERT (METRIC_ID, TABLE_NAME, LABEL, KIND, COL_A, COL_B, VALUE_FORMAT) "
+        "VALUES (source.METRIC_ID, source.TABLE_NAME, source.LABEL, source.KIND, source.COL_A, source.COL_B, source.VALUE_FORMAT)",
+        {"id": metric_id, "t": table, "label": label, "kind": kind, "a": col_a,
+         "b": col_b, "format": value_format},
+    )
+    log_change(admin, "SAVE_METRIC", table, f"saved metric '{label}' ({kind}: {col_a}, {col_b})")
+    return metric_id
+
+
+def delete_metric(admin: str, table: str, metric_id: str) -> None:
+    row = table_metrics(table)
+    match = row[row["METRIC_ID"].astype(str) == str(metric_id)]
+    if match.empty:
+        raise ValueError("That metric is no longer available.")
+    label = str(match.iloc[0]["LABEL"])
+    run_query("DELETE FROM METRICS WHERE TABLE_NAME = %(t)s AND METRIC_ID = %(id)s",
+              {"t": table, "id": metric_id})
+    log_change(admin, "DELETE_METRIC", table, f"deleted metric '{label}'")

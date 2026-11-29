@@ -11,6 +11,7 @@ OWN = {"row_scope": "OWN", "username": "bob"}
 real = {"STATUS": ["ON_HOLD", "DONE"], "PLANT": ["Pune", "Phaltan"]}
 dist = lambda t, c: real.get(c, [])
 T = "PRODUCTION_ORDERS"
+QUALIFIED = {"APP_DB.PUBLIC.PRODUCTION_ORDERS": schema[T]}
 fails = 0
 
 def good(name, sql, user=ALL, check=None):
@@ -44,6 +45,23 @@ good("row scope", f"SELECT PLANT FROM {T}", OWN, check=lambda g: "%(owner)s" in 
 g = guard(f"SELECT COUNT(*) AS N FROM {T} WHERE STATUS = 'banana'", ALL, schema, dist)
 print("PASS unmatched value reported" if g["unmatched"] else "FAIL unmatched not reported")
 fails += (not g["unmatched"])
+
+try:
+    g = guard("SELECT ENGINE_MODEL, SUM(QTY_BUILT) AS BUILT FROM APP_DB.PUBLIC.PRODUCTION_ORDERS GROUP BY ENGINE_MODEL",
+              ALL, QUALIFIED, dist)
+    passed = g["receipt"]["tables"] == ["APP_DB.PUBLIC.PRODUCTION_ORDERS"]
+    print("PASS authorized qualified table" if passed else "FAIL authorized qualified table")
+    fails += not passed
+except Exception as e:
+    print("FAIL authorized qualified table ->", e); fails += 1
+
+try:
+    g = guard("SELECT ENGINE_MODEL FROM APP_DB.PUBLIC.PRODUCTION_ORDERS", OWN, QUALIFIED, dist)
+    passed = "%(owner)s" in g["sql"] and g["params"] == {"owner": "bob"}
+    print("PASS qualified own-row scope" if passed else "FAIL qualified own-row scope")
+    fails += not passed
+except Exception as e:
+    print("FAIL qualified own-row scope ->", e); fails += 1
 
 bad("two statements", f"SELECT 1 FROM {T}; SELECT 2 FROM {T}")
 bad("drop", f"DROP TABLE {T}")

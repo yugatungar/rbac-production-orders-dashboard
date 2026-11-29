@@ -15,16 +15,6 @@ from src.db import run_query
 
 MAX_REPAIRS = 2
 
-# Business definitions, written once. Edit this for your tables. A definition is shown only if the table exists for the role.
-METRICS = {
-    "PRODUCTION_ORDERS": ("QTY_BUILT", "QTY_PLANNED", "DEFECT_COUNT", """Definitions for PRODUCTION_ORDERS (use exactly):
-- defect rate % = SUM(DEFECT_COUNT) * 100.0 / NULLIF(SUM(QTY_BUILT), 0)
-- completion % = SUM(QTY_BUILT) * 100.0 / NULLIF(SUM(QTY_PLANNED), 0)
-- shortfall = SUM(QTY_PLANNED) - SUM(QTY_BUILT)
-- "units" or "built quantity" = SUM(QTY_BUILT); "orders" = COUNT(*)
-- for time questions the date column is TARGET_DATE"""),
-}
-
 SYSTEM = """You write ONE Snowflake SELECT query that answers the user's question from the tables below.
 Reply with exactly one of:
 1. The SQL only: no markdown, no explanation.
@@ -36,14 +26,20 @@ Rules:
 - Read-only: one SELECT (a WITH clause is fine). Use only the listed tables and columns, spelled exactly.
   Never SELECT *; list the columns you need.
 - Answer exactly what was asked and nothing more: no extra measures, groupings or columns.
+- Interpret the user's intent using the available column descriptions and business definitions; do not guess a field when the schema does not support it.
+- For comparisons such as "planned vs built", include every requested measure as a separate aggregate, using the same grouping and filters.
+- For a time trend, group by DATE_TRUNC at the requested grain using an available date column, and order periods chronologically. If only separate year and month fields are available, group by both and order by both.
+- If the request is materially ambiguous, ask a short clarification instead of silently choosing a meaning.
 - Alias every computed column. Put the dimension columns first, then the column that answers the question
   FIRST among the numbers, then any helper numbers.
 - "which / who is highest, lowest, most, least": group by that item, ORDER BY the measure, LIMIT 1.
   "top / bottom N": ORDER BY the measure and LIMIT N.
+- For a request like "which plant has the most defects and which engine has the most in that plant", use sequential ranking: first aggregate and rank plants, then aggregate and rank engines only within the winning plant. Use a CTE or window functions; do not rank flat plant-engine pairs.
 - "highest and lowest" (or "best and worst", "max and min") together: ONE query, one row per group, ORDER BY the measure DESC, no LIMIT, no UNION. The system picks out the highest and lowest itself.
 - Never use UNION. If you need two results, use one query with a window function.
 - Rates and percents: compute them in SQL with the definitions given, divide with NULLIF(..., 0), ROUND(..., 2),
   and end the alias with _PCT.
+- Use configured business metric definitions from the available-data schema when the user's term matches one.
 - Row lists ("list", "show", "which orders"): select only the columns the question needs plus an identifier
   column, filter on every condition named, ORDER BY something sensible, LIMIT 25 unless a number is given.
 - Months named without a year: use EXTRACT(MONTH FROM col) IN (...) and also select EXTRACT(YEAR FROM col) AS YEAR.
@@ -72,14 +68,6 @@ def parse_reply(text):
     return "bad", "Reply with only a SQL query, or ASK: or CANNOT:."
 
 
-def _metrics(schema: dict) -> str:
-    out = []
-    for table, (c1, c2, c3, text) in METRICS.items():
-        if table in schema and all(c in schema[table]["columns"] for c in (c1, c2, c3)):
-            out.append(text)
-    return "\n".join(out)
-
-
 def _unmatched_to_ask(q: str, un: dict) -> dict:
     choices = difflib.get_close_matches(un["asked"], un["choices"], n=4, cutoff=0.3) or un["choices"][:4]
     opts = []
@@ -91,8 +79,8 @@ def _unmatched_to_ask(q: str, un: dict) -> dict:
 
 
 def _run(user, q, provider, schema):
-    system = (SYSTEM + f"\nToday's date is {date.today().isoformat()}.\n\n" + _metrics(schema)
-              + "\n\nAvailable data:\n" + schema_for_prompt(schema))
+    system = (SYSTEM + f"\nToday's date is {date.today().isoformat()}.\n\n"
+              + "Available data:\n" + schema_for_prompt(schema))
     messages = [{"role": "user", "content": "Question: " + q}]
     dist = lambda t, c: distinct_values(user, t, c, schema)
     errors = []

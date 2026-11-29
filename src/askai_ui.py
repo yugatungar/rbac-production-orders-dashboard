@@ -149,9 +149,10 @@ def _wants_chart(res: dict) -> bool:
 
 def render_ai_box(user: dict) -> None:
     import os
-    if os.getenv("AGENT_MODE", "json").lower() == "sql":
+    mode = os.getenv("AGENT_MODE", "multi").strip().lower()
+    if mode in {"sql", "multi"}:
         from src.askai_sql_ui import render_sql_box
-        return render_sql_box(user)
+        return render_sql_box(user, multi_agent=(mode == "multi"))
     st.subheader("Ask AI")
     st.caption("Describe the chart you want. The AI only sees your question and the column names "
                "you are allowed to see, never your data.")

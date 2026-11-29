@@ -47,6 +47,12 @@ def _short(e) -> str:
     return " ".join(str(e).split())[:160]
 
 
+def _table_name(table: exp.Table) -> str:
+    parts = [table.args[key].name for key in ("catalog", "db") if table.args.get(key)]
+    parts.append(table.name)
+    return ".".join(parts)
+
+
 def _fix_values(q, schema, alias_map, distinct_fn):
     notes, unmatched, cache = [], [], {}
 
@@ -127,19 +133,25 @@ def guard(sql: str, user: dict, schema: dict, distinct_fn=None) -> dict:
         raise GuardError("A WITH name may not reuse a table name.")
     used = []
     for t in tree.find_all(exp.Table):
-        if t.args.get("db") or t.args.get("catalog"):
-            raise GuardError("Use plain table names, not schema-qualified ones.")
-        n = t.name.upper()
+        n = _table_name(t).upper()
         if n in cte_names:
             continue
         if n not in allowed:
-            raise GuardError(f"Table {t.name} is not available. Available tables: " + ", ".join(schema) + ".")
+            raise GuardError(f"Table {_table_name(t)} is not available. Available tables: " + ", ".join(schema) + ".")
         if allowed[n] not in used:
             used.append(allowed[n])
     if not used:
         raise GuardError("The query must read from one of the available tables.")
 
-    sch = {t: {c: _KIND.get(i["kind"], "VARCHAR") for c, i in schema[t]["columns"].items()} for t in used}
+    sch = {}
+    for table in used:
+        parts = table.split(".")
+        node = sch
+        for part in parts[:-1]:
+            node = node.setdefault(part, {})
+        node[parts[-1]] = {
+            c: _KIND.get(i["kind"], "VARCHAR") for c, i in schema[table]["columns"].items()
+        }
     try:
         q = qualify(tree.copy(), schema=sch, dialect="snowflake", validate_qualify_columns=True)
     except Exception as e:
@@ -160,8 +172,9 @@ def guard(sql: str, user: dict, schema: dict, distinct_fn=None) -> dict:
     cols_used = sorted({c.name.upper() for c in q.find_all(exp.Column) if c.name.upper() in ok})
     alias_map = {}
     for t in q.find_all(exp.Table):
-        if t.name.upper() in allowed:
-            alias_map[(t.alias or t.name).upper()] = allowed[t.name.upper()]
+        n = _table_name(t).upper()
+        if n in allowed:
+            alias_map[(t.alias or t.name).upper()] = allowed[n]
     notes, unmatched = ([], [])
     if distinct_fn is not None:
         notes, unmatched = _fix_values(q, schema, alias_map, distinct_fn)
@@ -169,7 +182,7 @@ def guard(sql: str, user: dict, schema: dict, distinct_fn=None) -> dict:
     params = {}
     if user.get("row_scope") != "ALL":
         for t in list(q.find_all(exp.Table)):
-            n = t.name.upper()
+            n = _table_name(t).upper()
             if n in cte_names:
                 continue
             real = allowed[n]
@@ -177,7 +190,7 @@ def guard(sql: str, user: dict, schema: dict, distinct_fn=None) -> dict:
             if not owner or not SAFE_NAME.match(owner) or owner not in _actual_columns(real):
                 raise GuardError("Your role can only see its own rows, and this table has no owner column.")
             cols = ", ".join(f'"{c}"' for c in schema[real]["columns"])
-            inner = sqlglot.parse_one(f"SELECT {cols} FROM \"{real}\" WHERE \"{owner}\" = '{OWNER_TOKEN}'", read="snowflake")
+            inner = sqlglot.parse_one(f"SELECT {cols} FROM {real} WHERE \"{owner}\" = '{OWNER_TOKEN}'", read="snowflake")
             t.replace(exp.Subquery(this=inner, alias=exp.TableAlias(this=exp.to_identifier(t.alias or t.name, quoted=True))))
         params["owner"] = user["username"]
 
@@ -200,5 +213,5 @@ def guard(sql: str, user: dict, schema: dict, distinct_fn=None) -> dict:
     if params:
         out = out.replace("%", "%%").replace(f"'{OWNER_TOKEN}'", "%(owner)s")
     receipt = {"tables": list(used), "columns_used": cols_used, "columns_allowed": len(ok),
-               "row_filter": bool(params), "limit_added": limit_added, "fixes": list(notes)}
+               "row_filter": bool(params), "limit_added": limit_added, "row_cap": MAX_ROWS, "fixes": list(notes)}
     return {"sql": out, "params": params, "notes": notes, "unmatched": unmatched, "receipt": receipt}

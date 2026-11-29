@@ -16,7 +16,7 @@ def _num(v) -> str:
 def _label(m: dict) -> str:
     col = m.get("column")
     if not col:
-        return "number of rows"
+        return "number of rows"        
     return f"{WORDS.get(m.get('agg'), '')} {col.replace('_', ' ').lower()}".strip()
 
 

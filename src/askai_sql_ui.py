@@ -6,14 +6,24 @@ import streamlit as st
 from src.agent import presenter
 from src.agent.llm import LLMError, get_provider
 from src.agent.schema import build_schema
+from src.agent.orchestrator import answer_multi
 from src.agent.sql_agents import answer_sql
 
 Q, RUN, RES, SCH = "sql_q", "sql_run", "sql_res", "sql_schema"
+CLARIFICATION = "sql_clarification"
 
 
-def _set(text: str) -> None:
-    st.session_state[Q] = text
+def _choose_clarification(original: str, answer: str) -> None:
+    st.session_state[CLARIFICATION] = {"original": original, "answer": answer}
     st.session_state[RUN] = True
+
+
+def _question_with_clarification(original: str, clarification: dict | None) -> str:
+    if clarification and clarification.get("original") == original:
+        answer = str(clarification.get("answer", "")).strip()
+        if answer:
+            return f"{original}\n\nClarification chosen by the user: {answer}"
+    return original
 
 
 def _schema(user: dict) -> dict:
@@ -26,21 +36,29 @@ def _schema(user: dict) -> dict:
     return s
 
 
-def render_sql_box(user: dict) -> None:
+def render_sql_box(user: dict, multi_agent: bool = False) -> None:
     st.subheader("Ask AI")
-    st.caption("Ask in plain English. The AI writes a read-only query, which is checked against what your role "
-               "may see before it runs. The AI never sees your data.")
+    if multi_agent:
+        st.caption("Intent and Query Plan agents interpret your question. Code checks the role-approved schema and "
+                   "builds the query; the guarded SQL agent is used only as a fallback. The AI never sees your rows.")
+    else:
+        st.caption("Ask in plain English. The AI writes a read-only query, which is checked against what your role "
+                   "may see before it runs. The AI never sees your data.")
     st.text_input("Your question", key=Q, max_chars=400, placeholder="For example: which plant has the lowest defect rate")
     clicked = st.button("Ask AI", key="sql_go")
-    if clicked or st.session_state.pop(RUN, False):
+    rerun_requested = st.session_state.pop(RUN, False)
+    if clicked or rerun_requested:
         q = st.session_state.get(Q, "")
+        clarification = st.session_state.pop(CLARIFICATION, None)
+        agent_question = _question_with_clarification(q, clarification)
         try:
             provider = get_provider()
         except LLMError as e:
             st.session_state[RES] = {"status": "error", "message": str(e)}
         else:
             with st.spinner("Thinking..."):
-                st.session_state[RES] = answer_sql(user, q, provider, schema=_schema(user))
+                answerer = answer_multi if multi_agent else answer_sql
+                st.session_state[RES] = answerer(user, agent_question, provider, schema=_schema(user))
             st.session_state[RES]["asked"] = q
     res = st.session_state.get(RES)
     if not res:
@@ -74,7 +92,7 @@ def render_sql_box(user: dict) -> None:
                 else:
                     st.markdown("- **Row filter:** not needed, your role can see all rows")
                 if rc["limit_added"]:
-                    st.markdown("- **Row cap:** limit of 500 added")
+                    st.markdown(f"- **Row cap:** limit of {rc.get('row_cap', 500):,} added")
                 else:
                     st.markdown("- **Row cap:** query already had a limit within 500")
                 st.markdown("- **Value fixes:** " + ("; ".join(rc["fixes"]) if rc["fixes"] else "none needed"))
@@ -93,7 +111,10 @@ def render_sql_box(user: dict) -> None:
         if opts:
             cols = st.columns(len(opts))
             for i, o in enumerate(opts):
-                cols[i].button(o, key=f"sql_opt_{i}", on_click=_set, args=(o,))
+                cols[i].button(
+                    o, key=f"sql_opt_{i}", on_click=_choose_clarification,
+                    args=(res.get("asked", ""), o),
+                )
     elif status == "cannot":
         st.warning(res.get("reason") or "I cannot answer that from the data you can see.")
     else:

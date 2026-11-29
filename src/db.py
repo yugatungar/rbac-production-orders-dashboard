@@ -40,7 +40,36 @@ def run_query(sql: str, params: dict | None = None) -> pd.DataFrame:
     cur = get_connection().cursor()
     try:
         cur.execute(sql, params or {})
+        if cur.description is None:
+            return pd.DataFrame()
         columns = [c[0] for c in cur.description]
         return pd.DataFrame(cur.fetchall(), columns=columns)
     finally:
+        cur.close()
+
+
+def run_transaction(statements: list[tuple[str, dict]]) -> int:
+    """Execute a write and its audit records atomically."""
+    conn = get_connection()
+    cur = conn.cursor()
+    try:
+        conn.autocommit = False
+        cur.execute("BEGIN")
+        affected = 0
+        for index, (sql, params) in enumerate(statements):
+            cur.execute(sql, params or {})
+            if index == 0:
+                affected = cur.rowcount if cur.rowcount >= 0 else 1
+                if affected != 1:
+                    raise RuntimeError("STALE_ORDER_VERSION")
+        conn.commit()
+        return affected
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        try:
+            conn.autocommit = True
+        except Exception:
+            pass
         cur.close()

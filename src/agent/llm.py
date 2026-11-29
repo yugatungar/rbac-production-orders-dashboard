@@ -99,16 +99,16 @@ def _raise_friendly(e: Exception):
 
 
 class OpenAIProvider:
-    """OpenAI-compatible API (OpenAI, Groq, Cerebras, Ollama). Needs OPENAI_API_KEY in .env."""
+    """OpenAI-compatible API. Needs OPENAI_API_KEY and OPENAI_MODEL in .env."""
     name = "openai"
 
-    def __init__(self, api_key: str, model: str):
+    def __init__(self, api_key: str, model: str, base_url: str | None = None):
         try:
             from openai import OpenAI
         except ImportError as e:
             raise LLMError("The OpenAI package is missing. Run: pip install openai") from e
         self.client = OpenAI(api_key=api_key, max_retries=2,
-                             base_url=os.getenv("OPENAI_BASE_URL") or None)
+                             base_url=base_url or os.getenv("OPENAI_BASE_URL") or None)
         self.model = model
 
     def complete(self, system: str, messages: list, json_mode: bool = True) -> str:
@@ -125,6 +125,11 @@ class OpenAIProvider:
         return text
 
 
+class GrokProvider(OpenAIProvider):
+    """Grok through xAI's OpenAI-compatible API."""
+    name = "grok"
+
+
 def get_provider():
     """Chosen by LLM_PROVIDER in .env. Only providers the company has approved should be added."""
     name = os.getenv("LLM_PROVIDER", "").strip().lower()
@@ -139,6 +144,13 @@ def get_provider():
         if not key or not model:
             raise LLMError("OPENAI_API_KEY and OPENAI_MODEL must be set in the .env file.")
         return OpenAIProvider(key, model)
+    if name == "grok":
+        key = os.getenv("GROK_API_KEY", "").strip()
+        model = os.getenv("GROK_MODEL", "").strip()
+        if not key or not model:
+            raise LLMError("GROK_API_KEY and GROK_MODEL must be set in the .env file.")
+        base_url = os.getenv("GROK_BASE_URL", "https://api.x.ai/v1").strip()
+        return GrokProvider(key, model, base_url)
     raise LLMError(f"No AI provider is configured yet (LLM_PROVIDER='{name}').")
 
 

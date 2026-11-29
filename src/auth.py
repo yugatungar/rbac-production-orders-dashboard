@@ -3,6 +3,8 @@
 import bcrypt
 import streamlit as st
 
+from src.ui import apply_enterprise_theme, page_heading
+
 from src.config import LOCK_MINUTES, MAX_FAILED_ATTEMPTS, SESSION_TIMEOUT_MINUTES
 from src.db import run_query
 
@@ -31,8 +33,9 @@ def log_event(username: str, action: str, detail: str = "") -> None:
 def _find_user(username: str):
     df = run_query(
         """
-        SELECT USERNAME, DISPLAY_NAME, PASSWORD_HASH, ROLE_NAME, IS_ACTIVE, FAILED_ATTEMPTS,
-               COALESCE(LOCKED_UNTIL > CURRENT_TIMESTAMP(), FALSE) AS IS_LOCKED
+         SELECT USERNAME, DISPLAY_NAME, PASSWORD_HASH, ROLE_NAME, IS_ACTIVE, FAILED_ATTEMPTS,
+             PASSWORD_RESET_REQUIRED,
+             COALESCE(LOCKED_UNTIL > CURRENT_TIMESTAMP(), FALSE) AS IS_LOCKED
         FROM APP_USERS
         WHERE USERNAME = %(u)s
         """,
@@ -80,6 +83,14 @@ def authenticate(username: str, password: str):
         log_event(username, "LOGIN_FAILED", "wrong password")
         return None, "Invalid username or password."
 
+    if row["PASSWORD_RESET_REQUIRED"]:
+        run_query(
+            "UPDATE APP_USERS SET FAILED_ATTEMPTS = 0, LOCKED_UNTIL = NULL WHERE USERNAME = %(u)s",
+            {"u": username},
+        )
+        log_event(username, "PASSWORD_RESET_REQUIRED")
+        return None, "PASSWORD_RESET_REQUIRED"
+
     run_query(
         "UPDATE APP_USERS SET FAILED_ATTEMPTS = 0, LOCKED_UNTIL = NULL, "
         "LAST_LOGIN = CURRENT_TIMESTAMP() WHERE USERNAME = %(u)s",
@@ -105,15 +116,67 @@ def logout(reason: str = "LOGOUT") -> None:
         st.session_state["notice"] = "Your session timed out. Please sign in again."
 
 
+def current_user():
+    user = st.session_state.get("user")
+    idle = time.time() - st.session_state.get("last_active", 0)
+    if user and idle > SESSION_TIMEOUT_MINUTES * 60:
+        logout("TIMEOUT")
+        return None
+    if user:
+        st.session_state["last_active"] = time.time()
+    return user
+
+
+def _password_reset_form(username: str) -> None:
+    st.info("Your temporary password was accepted. Set a new password to continue.")
+    with st.form("first_login_password_reset"):
+        password = st.text_input("New password (at least 12 characters)", type="password")
+        confirmation = st.text_input("Confirm new password", type="password")
+        submitted = st.form_submit_button("Set password", type="primary")
+    if not submitted:
+        return
+    if len(password) < 12:
+        st.error("Choose a password with at least 12 characters.")
+        return
+    if len(password.encode("utf-8")) > 72:
+        st.error("Password must be no more than 72 bytes.")
+        return
+    if password != confirmation:
+        st.error("The passwords do not match.")
+        return
+    run_query(
+        "UPDATE APP_USERS SET PASSWORD_HASH = %(h)s, PASSWORD_RESET_REQUIRED = FALSE, "
+        "FAILED_ATTEMPTS = 0, LOCKED_UNTIL = NULL WHERE USERNAME = %(u)s AND IS_ACTIVE = TRUE",
+        {"h": hash_password(password), "u": username},
+    )
+    log_event(username, "PASSWORD_CHANGED")
+    st.session_state.pop("password_reset_user", None)
+    user, message = authenticate(username, password)
+    if user:
+        st.session_state["user"] = user
+        st.session_state["last_active"] = time.time()
+    else:
+        st.session_state["notice"] = message or "Password updated. Please sign in with your new password."
+    st.rerun()
+
+
 def _login_form() -> None:
-    st.title("Cummins Dashboard")
-    notice = st.session_state.pop("notice", None)
-    if notice:
-        st.info(notice)
-    with st.form("login"):
-        username = st.text_input("Username")
-        password = st.text_input("Password", type="password")
-        submitted = st.form_submit_button("Sign in", type="primary")
+    left, center, right = st.columns([1, 1.15, 1])
+    with center:
+        reset_username = st.session_state.get("password_reset_user")
+        if reset_username:
+            page_heading("Secure workspace", "Choose a new password", "Set a new password to continue.")
+            _password_reset_form(reset_username)
+            return
+
+        page_heading("Secure workspace", "Cummins data operations", "Sign in with your assigned account.")
+        notice = st.session_state.pop("notice", None)
+        if notice:
+            st.info(notice)
+        with st.form("login"):
+            username = st.text_input("Username")
+            password = st.text_input("Password", type="password")
+            submitted = st.form_submit_button("Sign in", type="primary")
     if submitted:
         if not username or not password:
             st.error("Enter both username and password.")
@@ -123,18 +186,22 @@ def _login_form() -> None:
             st.session_state["user"] = user
             st.session_state["last_active"] = time.time()
             st.rerun()
+        elif message == "PASSWORD_RESET_REQUIRED":
+            st.session_state["password_reset_user"] = username.strip().lower()
+            st.rerun()
         else:
             st.error(message)
 
 
+def login_page() -> None:
+    apply_enterprise_theme()
+    _login_form()
+
+
 def require_login():
-    user = st.session_state.get("user")
-    idle = time.time() - st.session_state.get("last_active", 0)
-    if user and idle > SESSION_TIMEOUT_MINUTES * 60:
-        logout("TIMEOUT")
-        user = None
+    apply_enterprise_theme()
+    user = current_user()
     if user:
-        st.session_state["last_active"] = time.time()
         return user
     _login_form()
     st.stop()

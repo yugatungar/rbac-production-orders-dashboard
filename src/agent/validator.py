@@ -17,7 +17,7 @@ MAX_VALUES = 20
 MAX_GROUP_BY = 4
 MAX_DATE_FILTERS = 2
 DISTINCT_CAP = 50
-ALLOWED_KEYS = {"table", "chart", "x", "group_by", "measures", "color", "bucket", "filters", "date_filters", "focus", "ratio", "top"}
+ALLOWED_KEYS = {"table", "chart", "x", "group_by", "measures", "color", "bucket", "filters", "date_filters", "focus", "ratio", "top", "nested_rank"}
 DATE_KEYS = {"column", "year", "month", "months", "from", "to"}
 _AGG_WORDS = {"sum": "Sum", "total": "Sum", "average": "Average", "avg": "Average", "mean": "Average",
               "count": "Count", "min": "Min", "minimum": "Min", "max": "Max", "maximum": "Max"}
@@ -75,11 +75,40 @@ def validate(spec, schema: dict, distinct_fn) -> dict:
     if chart is None:
         errors.append("chart must be one of: " + ", ".join(CHARTS) + ".")
 
+    nested_rank = None
+    raw_nested = spec.get("nested_rank")
+    if raw_nested is not None:
+        nested_keys = {"primary", "secondary"}
+        order_keys = {"primary_order", "secondary_order"}
+        if (not isinstance(raw_nested, dict) or not nested_keys <= set(raw_nested)
+                or set(raw_nested) - nested_keys - order_keys):
+            errors.append("nested_rank must contain primary and secondary columns, optional orders, or be null.")
+        else:
+            primary = _match(raw_nested.get("primary"), names)
+            secondary = _match(raw_nested.get("secondary"), names)
+            if primary is None:
+                col_error("nested_rank primary", raw_nested.get("primary"))
+            if secondary is None:
+                col_error("nested_rank secondary", raw_nested.get("secondary"))
+            if primary and secondary:
+                if primary == secondary:
+                    errors.append("nested_rank needs two different dimensions.")
+                elif any(raw_nested.get(key, "desc") not in {"asc", "desc"} for key in order_keys):
+                    errors.append("nested_rank orders must be asc or desc.")
+                else:
+                    nested_rank = {
+                        "primary": primary,
+                        "secondary": secondary,
+                        "primary_order": raw_nested.get("primary_order", "desc"),
+                        "secondary_order": raw_nested.get("secondary_order", "desc"),
+                    }
+                    chart = "Table"
+
     # ---- what to group by: x for charts, group_by for Table
-    x = _match(spec.get("x"), names)
+    x = None if nested_rank else _match(spec.get("x"), names)
     group_by = []
     if chart == "Table":
-        raw_gb = spec.get("group_by")
+        raw_gb = [nested_rank["primary"], nested_rank["secondary"]] if nested_rank else spec.get("group_by")
         raw_gb = [] if raw_gb in (None, "") else raw_gb
         if not isinstance(raw_gb, list) or len(raw_gb) > MAX_GROUP_BY:
             errors.append(f"group_by must be a list of at most {MAX_GROUP_BY} column names.")
@@ -138,6 +167,8 @@ def validate(spec, schema: dict, distinct_fn) -> dict:
             measures.append({"column": col, "agg": agg})
         if chart == "Pie" and len(raw_measures) != 1:
             errors.append("A Pie chart needs exactly one measure.")
+        if nested_rank and len(measures) != 1:
+            errors.append("A nested ranking needs exactly one measure to rank at both levels.")
 
     # ---- date bucket
     bucket = spec.get("bucket")
@@ -291,6 +322,7 @@ def validate(spec, schema: dict, distinct_fn) -> dict:
 
     clean = {"table": table, "chart": chart, "x": x, "group_by": group_by, "bucket": bucket,
              "measures": measures, "color": color, "filters": filters, "date_filters": date_filters,
+             "nested_rank": nested_rank,
              "ratio": spec.get("ratio") is True and len(measures) == 2 and chart != "Pie"
                       and all(m["agg"] in ("Sum", "Count") for m in measures),
              "top": ({"n": spec["top"]["n"], "order": "asc" if spec["top"].get("order") == "asc" else "desc"}

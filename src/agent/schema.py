@@ -12,6 +12,7 @@ import streamlit as st
 
 from src.datasets import datasets_for_role, list_datasets, viewable_columns
 from src.db import run_query
+from src.metrics import metrics_for
 
 SAFE_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_$]*$")
 _NUMBER_TYPES = ("NUMBER", "DECIMAL", "NUMERIC", "INT", "BIGINT", "SMALLINT", "TINYINT",
@@ -68,6 +69,17 @@ def approved_descriptions(table: str) -> dict:
     return {r.COLUMN_NAME: (r.DESCRIPTION or "").strip()[:300] for r in df.itertuples(index=False)}
 
 
+def _metric_definition(metric: dict) -> str:
+    label = str(metric["label"]).strip()
+    col_a, col_b = metric["col_a"], metric["col_b"]
+    if str(metric["kind"]).upper() == "RATIO":
+        factor = " * 100.0" if str(metric.get("format") or "").upper() == "PERCENT" else ""
+        formula = f"SUM({col_a}){factor} / NULLIF(SUM({col_b}), 0)"
+    else:
+        formula = f"SUM({col_a}) - SUM({col_b})"
+    return f"  - {label}: {formula}"
+
+
 def build_schema(user: dict) -> dict:
     """{table: {'title', 'owner_column', 'columns': {col: {'kind', 'description'}}}} for this role."""
     allowed = set(datasets_for_role(user["role"]))
@@ -82,10 +94,15 @@ def build_schema(user: dict) -> dict:
             continue
         kinds = column_kinds(table)
         descs = approved_descriptions(table)
+        try:
+            metrics = metrics_for(user["role"], table)
+        except Exception:
+            metrics = []
         schema[table] = {
             "title": row.DISPLAY_NAME or table,
             "owner_column": row.OWNER_COLUMN,
             "columns": {c: {"kind": kinds.get(c, "text"), "description": descs.get(c, "")} for c in cols},
+            "metrics": metrics,
         }
     return schema
 
@@ -98,5 +115,8 @@ def schema_for_prompt(schema: dict) -> str:
         for c, info in t["columns"].items():
             desc = f": {info['description']}" if info["description"] else ""
             lines.append(f"  - {c} ({info['kind']}){desc}")
+        if t.get("metrics"):
+            lines.append("  BUSINESS METRICS (configured definitions):")
+            lines.extend(_metric_definition(metric) for metric in t["metrics"])
         lines.append("")
     return "\n".join(lines).strip()

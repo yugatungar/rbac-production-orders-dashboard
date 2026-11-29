@@ -10,8 +10,18 @@ SELECT
     UNIFORM(50, 500, RANDOM()),
     UNIFORM(0, 400, RANDOM()),
     UNIFORM(0, 12, RANDOM()),
-    DATEADD(day, UNIFORM(-120, 90, RANDOM()), CURRENT_DATE()),
-    DECODE(UNIFORM(1, 4, RANDOM()), 1, 'operator1', 2, 'operator1', 3, 'admin', 4, 'developer1')
+    DATEADD(day, UNIFORM(-120, 90, RANDOM()), CURRENT_DATE()),    ORDER_ID: Unique identifier for a production order.
+    ENGINE_MODEL: Engine model being produced for this order.
+    PLANT: Manufacturing plant responsible for the order.
+    STATUS: Current workflow state of the order, such as PLANNED, IN_PROGRESS, ON_HOLD, or COMPLETED.
+    QTY_PLANNED: Number of units planned for production.
+    QTY_BUILT: Number of units actually built so far.
+    DEFECT_COUNT: Number of defective units recorded for this order.
+    TARGET_DATE: Date the order is targeted for completion.
+    OWNER: Username responsible for the order; used to restrict operators to their own rows.
+    REMARKS: Free-text notes about the order.
+    UPDATED_AT: Timestamp when the order was last updated.
+    DECODE(UNIFORM(1, 4, RANDOM()), 1, 'operator1', 2, 'operator1', 3, 'admin', 4, 'operator1')
 FROM TABLE(GENERATOR(ROWCOUNT => 300));
 
 UPDATE PRODUCTION_ORDERS SET QTY_BUILT = LEAST(QTY_BUILT, QTY_PLANNED);

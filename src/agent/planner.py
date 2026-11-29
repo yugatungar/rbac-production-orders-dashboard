@@ -29,11 +29,14 @@ Reply with exactly one JSON object and nothing else. The request looks like this
                    "months": [1 to 12, ...] or null,
                    "from": "YYYY-MM-DD" or null, "to": "YYYY-MM-DD" or null}],
  "focus": {"column": "<column>", "value": "<value>"} or null,
+ "nested_rank": {"primary": "<column ranked first>", "secondary": "<column ranked within the primary winner>", "primary_order": "desc" | "asc", "secondary_order": "desc" | "asc"} or null,
  "ratio": true or false,
  "top": {"n": 3, "order": "asc" | "desc"} or null}
 
 Rules:
 - Use only the tables and columns listed under "Available data", spelled exactly. Never invent any.
+- If an Intent Agent interpretation is supplied, treat it as a hypothesis and verify it against the original question and available schema.
+- If the Intent Agent supplies nested_ranking, map both dimensions to exact columns and return nested_rank, preserving both ranking directions. The normal measures list must contain exactly the named measure. This means rank the primary groups first, then rank the secondary groups only within the winning primary group; do not flatten the ranking into independent pairs.
 - Sum, Average, Min and Max need a number column. To count rows use {"column": null, "agg": "Count"}.
 - A chart (Bar, Line, Area, Pie) groups by ONE column (x) and may split by ONE text column (color).
   For a trend over time use a date column as x with a Line chart.
@@ -106,11 +109,14 @@ def _ask_block(obj):
     return {"question": q, "options": opts} if q and len(opts) >= 2 else None
 
 
-def plan(provider, question: str, schema: dict, distinct_fn) -> dict:
+def plan(provider, question: str, schema: dict, distinct_fn, intent: dict | None = None) -> dict:
     """Returns a dict with 'status': ok | ask | cannot | error, plus 'attempts'."""
     system = (SYSTEM + f"\nToday's date is {date.today().isoformat()}.\n"
               + "\nAvailable data:\n" + schema_for_prompt(schema))
-    messages = [{"role": "user", "content": "Question: " + question}]
+    user_message = "Question: " + question
+    if intent:
+        user_message += "\n\nIntent Agent interpretation (untrusted; verify it):\n" + json.dumps(intent)
+    messages = [{"role": "user", "content": user_message}]
     errors = []
     for attempt in range(1, MAX_RETRIES + 2):
         reply = provider.complete(system, messages)
@@ -128,7 +134,13 @@ def plan(provider, question: str, schema: dict, distinct_fn) -> dict:
                 return {"status": "cannot", "attempts": attempt, "reason": clean_text(obj["cannot"], 200)}
             else:
                 reasoning = clean_text(obj.pop("reasoning", ""), 300)
-                res = validate(obj, schema, distinct_fn)
+                nested_required = bool(intent and intent.get("nested_ranking"))
+                if nested_required and not obj.get("nested_rank"):
+                    res = {"ok": False, "errors": [
+                        "Intent requires a dependent ranking. Return nested_rank with the first dimension and the dimension ranked within its winner."
+                    ]}
+                else:
+                    res = validate(obj, schema, distinct_fn)
                 if res["ok"]:
                     return {"status": "ok", "attempts": attempt, "spec": res["spec"], "reasoning": reasoning,
                             "clarify": res["clarify"], "notes": res["notes"], "focus": res.get("focus")}

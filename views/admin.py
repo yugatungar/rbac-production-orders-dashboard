@@ -2,9 +2,12 @@
 import streamlit as st
 
 from src import adminstore as store
+from src.agent.schema import column_kinds
 from src.auth import require_login
+from src.config import load_settings
 
 user = require_login()
+settings = load_settings()
 if user["role"] != store.ADMIN_ROLE:
     st.error("Only administrators can open this page.")
     st.stop()
@@ -19,7 +22,51 @@ flash = st.session_state.pop("adm_flash", None)
 if flash:
     st.success(flash)
 
-tab_access, tab_log = st.tabs(["Tables and access", "Change log"])
+tab_users, tab_access, tab_log = st.tabs(["Users", "Tables and access", "Change log"])
+
+with tab_users:
+    st.subheader("Register a person")
+    st.caption("Create an account and assign a role. A one-time temporary password is generated; the person must replace it at first sign-in.")
+    try:
+        account_roles = store.available_roles()
+        accounts = store.users()
+    except Exception as e:
+        st.error(f"Could not load user accounts or roles: {e}")
+        account_roles = []
+        accounts = pd.DataFrame()
+
+    if not account_roles:
+        st.info("No roles are configured in APP_ROLES yet.")
+    else:
+        form_version = st.session_state.get("adm_user_form_version", 0)
+        with st.form(f"adm_create_user_{form_version}"):
+            username = st.text_input("Username", key=f"adm_user_name_{form_version}")
+            display_name = st.text_input("Display name", key=f"adm_user_display_{form_version}")
+            role = st.selectbox("Role", account_roles, key=f"adm_user_role_{form_version}")
+            submitted = st.form_submit_button("Register user", type="primary")
+        if submitted:
+            try:
+                temporary_password = store.register_user(user["username"], username, display_name, role)
+                st.success(f"Registered {username.strip().lower()} with role {role}.")
+                st.warning("Copy this temporary password now and deliver it through a secure channel. It will not be shown again.")
+                st.code(temporary_password)
+                st.session_state["adm_user_form_version"] = form_version + 1
+                accounts = store.users()
+            except Exception as e:
+                st.error(f"Could not register the user: {e}")
+
+    st.subheader("Registered users")
+    if accounts.empty:
+        st.info("No user accounts found.")
+    else:
+        st.dataframe(
+            accounts.rename(columns={
+                "USERNAME": "Username", "DISPLAY_NAME": "Display name", "ROLE_NAME": "Role",
+                "IS_ACTIVE": "Active", "PASSWORD_RESET_REQUIRED": "Password reset required",
+                "CREATED_AT": "Created", "LAST_LOGIN": "Last login",
+            }),
+            hide_index=True,
+        )
 
 with tab_access:
     # ---------- Registered tables ----------
@@ -39,14 +86,26 @@ with tab_access:
         "The app can only read tables that its Snowflake role (APP_ROLE) has been granted SELECT on. "
         "A new table starts visible to ADMIN only. You open it up below."
     )
-    with st.expander("Browse a schema for tables"):
-        schema = st.text_input("Schema (DATABASE.SCHEMA)", value="APP_DB.PUBLIC", key="adm_schema")
-        if st.button("List tables", key="adm_browse"):
+    with st.expander("Browse database for data tables"):
+        database = st.text_input("Database", value=settings.database or "APP_DB", key="adm_browse_database")
+        st.caption("App access, user, and audit tables are hidden. Only tables visible to the app's Snowflake role are listed.")
+        if st.button("Find data tables", key="adm_browse"):
             try:
-                found = store.browse_schema(store.normalise(schema))
-                st.write(", ".join(found) if found else "No tables visible to the app in that schema.")
+                found = store.browse_database(database)
+                st.session_state["adm_browse_result"] = (store.normalise(database), found)
             except Exception as e:
-                st.error(f"Could not list tables: {e}")
+                st.error(f"Could not browse this database: {e}")
+
+        browse_result = st.session_state.get("adm_browse_result")
+        if browse_result and browse_result[0] == store.normalise(database):
+            found = browse_result[1]
+            if not found:
+                st.info("No business tables are visible in this database. Check the database name, or ask your Snowflake admin to grant the app role access to the data schema and tables.")
+            else:
+                picked = st.selectbox("Tables found", found, key=f"adm_browse_pick_{store.normalise(database)}")
+                if st.button("Use selected table", key="adm_use_browse_pick"):
+                    st.session_state["adm_new_name"] = picked
+                    st.rerun()
 
     new_name = st.text_input("Table name (DATABASE.SCHEMA.TABLE)", key="adm_new_name", placeholder="APP_DB.PUBLIC.MY_TABLE")
     if st.button("Check table", key="adm_check_btn"):
@@ -88,6 +147,7 @@ with tab_access:
     # ---------- Edit access ----------
     st.subheader("Edit access")
     if tables.empty:
+        st.info("Register a table above before editing its access. New tables are restricted to ADMIN until you grant roles access.")
         st.stop()
 
     version = st.session_state.get("adm_ver", 0)
@@ -156,9 +216,9 @@ with tab_access:
                          "to the access tables. If it failed part-way, the table may be closed to everyone except "
                          "ADMIN; saving again fixes it.")
 
-    with st.expander("Column descriptions (help the AI understand each column)"):
-        st.caption("Say in plain words what each column means. Do not put secrets or personal data here: "
-                   "these may be sent to the AI provider, only for roles that can view the column.")
+    with st.expander("AI column descriptions"):
+        st.caption("Describe business meaning, units, valid values, or date semantics. Saved descriptions are sent to the AI "
+                   "only for roles allowed to view that column. Do not include secrets or personal data.")
         descs = store.column_descriptions(sel)
         desc_df = st.data_editor(
             pd.DataFrame({"Description": [descs.get(c) or "" for c in columns]}, index=columns),
@@ -173,6 +233,81 @@ with tab_access:
                 st.rerun()
             except Exception as e:
                 st.error(f"Could not save descriptions: {e}")
+
+    with st.expander("Business metrics for AI and charts"):
+        st.caption("Configure reusable ratios or differences from numeric columns. Metrics are shown to the AI "
+                   "only when your role can view both source columns. Arbitrary SQL formulas are not accepted.")
+        try:
+            metric_rows = store.table_metrics(sel)
+            numeric_columns = [c for c, kind in column_kinds(sel).items() if kind == "number"]
+        except Exception as e:
+            st.error(f"Could not load metric definitions: {e}")
+            metric_rows = pd.DataFrame(columns=["METRIC_ID", "LABEL", "KIND", "COL_A", "COL_B", "VALUE_FORMAT"])
+            numeric_columns = []
+
+        if not metric_rows.empty:
+            st.dataframe(
+                metric_rows.rename(columns={
+                    "LABEL": "Metric", "KIND": "Type", "COL_A": "First column",
+                    "COL_B": "Second column", "VALUE_FORMAT": "Format",
+                }).drop(columns=["METRIC_ID"]),
+                hide_index=True,
+                use_container_width=True,
+            )
+
+        if len(numeric_columns) < 2:
+            st.info("A ratio or difference needs at least two numeric columns in this table.")
+        else:
+            metric_options = ["(new metric)"] + metric_rows["METRIC_ID"].astype(str).tolist()
+            metric_labels = dict(zip(metric_rows.get("METRIC_ID", []), metric_rows.get("LABEL", [])))
+            chosen_metric = st.selectbox(
+                "Metric definition",
+                metric_options,
+                format_func=lambda value: "Create a new metric" if value == "(new metric)" else str(metric_labels.get(value, value)),
+                key=f"adm_metric_pick_{sel}_{version}",
+            )
+            current_rows = metric_rows[metric_rows["METRIC_ID"].astype(str) == chosen_metric]
+            current_metric = current_rows.iloc[0] if not current_rows.empty else None
+            default_a = str(current_metric["COL_A"]) if current_metric is not None else numeric_columns[0]
+            default_b = str(current_metric["COL_B"]) if current_metric is not None else numeric_columns[min(1, len(numeric_columns) - 1)]
+            default_kind = str(current_metric["KIND"]).upper() if current_metric is not None else "RATIO"
+            default_format = str(current_metric["VALUE_FORMAT"]).upper() if current_metric is not None else "NUMBER"
+            with st.form(f"adm_metric_form_{sel}_{chosen_metric}_{version}"):
+                metric_label = st.text_input(
+                    "Metric name", value=str(current_metric["LABEL"]) if current_metric is not None else "",
+                )
+                metric_kind = st.selectbox("Definition", ["RATIO", "DIFFERENCE"],
+                                           index=0 if default_kind == "RATIO" else 1)
+                metric_a = st.selectbox("First numeric column", numeric_columns,
+                                        index=numeric_columns.index(default_a) if default_a in numeric_columns else 0)
+                metric_b = st.selectbox("Second numeric column", numeric_columns,
+                                        index=numeric_columns.index(default_b) if default_b in numeric_columns else 0)
+                metric_format = st.selectbox("Display format", ["NUMBER", "PERCENT"],
+                                             index=1 if default_format == "PERCENT" else 0)
+                saved_metric = st.form_submit_button("Save metric", type="primary")
+            if saved_metric:
+                try:
+                    store.save_metric(
+                        user["username"], sel,
+                        None if chosen_metric == "(new metric)" else chosen_metric,
+                        metric_label, metric_kind, metric_a, metric_b, metric_format,
+                    )
+                    st.cache_data.clear()
+                    st.session_state["adm_flash"] = f"Metric '{metric_label.strip()}' saved for {sel}."
+                    st.rerun()
+                except Exception as e:
+                    st.error(f"Could not save the metric: {e}")
+            if current_metric is not None:
+                delete_confirm = st.checkbox("Confirm deleting this metric", key=f"adm_metric_delete_confirm_{sel}_{chosen_metric}")
+                if st.button("Delete metric", disabled=not delete_confirm, key=f"adm_metric_delete_{sel}_{chosen_metric}"):
+                    try:
+                        store.delete_metric(user["username"], sel, chosen_metric)
+                        st.cache_data.clear()
+                        st.session_state["adm_flash"] = f"Metric '{current_metric['LABEL']}' deleted from {sel}."
+                        st.rerun()
+                    except Exception as e:
+                        st.error(f"Could not delete the metric: {e}")
+
     with st.expander("Remove this table from the app"):
         if sel == store.PROTECTED_TABLE:
             st.caption("This table is used by the Data and Executive pages and cannot be removed.")

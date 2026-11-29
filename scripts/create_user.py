@@ -1,4 +1,4 @@
-﻿import getpass
+﻿import secrets
 import sys
 
 from src.auth import hash_password
@@ -19,30 +19,27 @@ def main():
         print(f"Unknown role {role}. Valid roles: {', '.join(valid_roles)}")
         sys.exit(1)
 
-    password = getpass.getpass("Password (min 8 characters): ")
-    if len(password) < 8:
-        print("Password too short.")
-        sys.exit(1)
-    if password != getpass.getpass("Repeat password: "):
-        print("Passwords do not match.")
-        sys.exit(1)
-
+    password = secrets.token_urlsafe(24)
     hashed = hash_password(password)
     exists = run_query("SELECT 1 FROM APP_USERS WHERE USERNAME = %(u)s", {"u": username})
     if exists.empty:
         run_query(
-            "INSERT INTO APP_USERS (USERNAME, DISPLAY_NAME, PASSWORD_HASH, ROLE_NAME) "
-            "VALUES (%(u)s, %(d)s, %(h)s, %(r)s)",
+            "INSERT INTO APP_USERS (USERNAME, DISPLAY_NAME, PASSWORD_HASH, ROLE_NAME, PASSWORD_RESET_REQUIRED) "
+            "VALUES (%(u)s, %(d)s, %(h)s, %(r)s, TRUE)",
             {"u": username, "d": display_name, "h": hashed, "r": role},
         )
         print(f"Created user {username} ({role}).")
     else:
         run_query(
             "UPDATE APP_USERS SET DISPLAY_NAME = %(d)s, PASSWORD_HASH = %(h)s, ROLE_NAME = %(r)s, "
-            "IS_ACTIVE = TRUE, FAILED_ATTEMPTS = 0, LOCKED_UNTIL = NULL WHERE USERNAME = %(u)s",
+            "IS_ACTIVE = TRUE, FAILED_ATTEMPTS = 0, LOCKED_UNTIL = NULL, PASSWORD_RESET_REQUIRED = TRUE "
+            "WHERE USERNAME = %(u)s",
             {"u": username, "d": display_name, "h": hashed, "r": role},
         )
         print(f"Updated user {username} ({role}).")
+
+    print(f"Temporary password for {username} (shown once): {password}")
+    print("The user must change it when they first sign in.")
 
 
 main()

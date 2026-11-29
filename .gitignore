@@ -1,12 +1,8 @@
 .env
-.env.*
-!.env.example
 .venv/
 __pycache__/
-*.py[cod]
-.pytest_cache/
+*.pyc
 .streamlit/secrets.toml
 *.p8
 *.pem
-*.bak*
 .DS_Store
